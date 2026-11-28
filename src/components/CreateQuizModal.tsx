@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { X, Plus, Sparkles, Copy, Check, ExternalLink, AlertCircle, FileCode, Folder, Tag } from "lucide-react";
+import { X, Plus, Sparkles, Copy, Check, ExternalLink, AlertCircle, FileCode, Folder, Tag, ShieldAlert } from "lucide-react";
 import { createQuizAction } from "@/app/actions/quiz";
 import { validateQuestionJson } from "@/lib/validator";
 import { Quiz } from "@/lib/types";
@@ -46,6 +46,7 @@ export default function CreateQuizModal({
   const [category, setCategory] = useState("");
   const [tags, setTags] = useState<string[]>([]);
   const [tagInput, setTagInput] = useState("");
+  const [maxTabSwitches, setMaxTabSwitches] = useState<string>("");
   const [jsonText, setJsonText] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,12 +98,14 @@ export default function CreateQuizModal({
 
     setLoading(true);
     try {
+      const parsedMaxSwitches = maxTabSwitches.trim() ? parseInt(maxTabSwitches, 10) : undefined;
       const res = await createQuizAction(
         effectiveTitle,
         jsonText,
         headerImageUrl.trim() || undefined,
         category.trim() || undefined,
-        tags
+        tags,
+        parsedMaxSwitches && parsedMaxSwitches > 0 ? parsedMaxSwitches : undefined
       );
       if (res.success && res.quiz) {
         setCreatedQuiz(res.quiz);
@@ -142,6 +145,7 @@ export default function CreateQuizModal({
     setCategory("");
     setTags([]);
     setTagInput("");
+    setMaxTabSwitches("");
     setJsonText("");
     setError(null);
     setCreatedQuiz(null);
@@ -343,6 +347,31 @@ export default function CreateQuizModal({
                         </button>
                       ))}
                   </div>
+                </div>
+              </div>
+
+              {/* Proctoring Tab-Switch Lockout Setting */}
+              <div className="p-3.5 bg-red-50/50 border border-red-200/80 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <label className="text-xs font-semibold text-red-900 uppercase tracking-wider flex items-center gap-1.5">
+                    <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
+                    Max Tab Switches Before Block (Optional)
+                  </label>
+                  <p className="text-[11px] text-red-700/80 mt-0.5">
+                    When set, candidates who reach this limit are locked out until you reset their session in Live Monitor.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={maxTabSwitches}
+                    onChange={(e) => setMaxTabSwitches(e.target.value)}
+                    placeholder="e.g. 3"
+                    className="w-24 bg-white border border-red-300 rounded-lg px-3 py-2 text-sm font-bold text-center text-red-700 placeholder:text-gray-400 placeholder:font-normal focus:border-red-500 focus:outline-none"
+                  />
+                  <span className="text-xs text-gray-500 font-medium">switches</span>
                 </div>
               </div>
 

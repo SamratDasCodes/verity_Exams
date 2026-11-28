@@ -37,6 +37,8 @@ import {
   X,
   HelpCircle,
   ShieldAlert,
+  Lock,
+  Unlock,
 } from "lucide-react";
 import {
   getQuizAnalyticsAction,
@@ -44,6 +46,8 @@ import {
   deleteAttemptAction,
   clearAttemptsForQuizAction,
   deleteQuizAction,
+  updateQuizMaxTabSwitchesAction,
+  resetBlockedStudentSessionAction,
 } from "@/app/actions/quiz";
 import { Quiz, Attempt, QuestionBreakdown, ActiveStudentSession } from "@/lib/types";
 import { formatDate } from "@/lib/utils";
@@ -93,6 +97,14 @@ export default function QuizAnalyticsClient({
 
   const [isDeletingQuiz, setIsDeletingQuiz] = useState(false);
   const [deletingQuiz, setDeletingQuiz] = useState(false);
+
+  // Tab-Switch Block Limit Settings & Reset States
+  const [tabLimitInput, setTabLimitInput] = useState<string>(
+    initialQuiz.max_tab_switches ? String(initialQuiz.max_tab_switches) : ""
+  );
+  const [savingTabLimit, setSavingTabLimit] = useState(false);
+  const [tabLimitSaved, setTabLimitSaved] = useState(false);
+  const [unlockingTrainee, setUnlockingTrainee] = useState<string | null>(null);
 
   // Real-time Proctoring Poller (every 3.5s)
   useEffect(() => {
@@ -184,6 +196,46 @@ export default function QuizAnalyticsClient({
     }
   };
 
+  const handleSaveTabLimit = async () => {
+    setSavingTabLimit(true);
+    setTabLimitSaved(false);
+    try {
+      const parsed = tabLimitInput.trim() ? parseInt(tabLimitInput, 10) : undefined;
+      const validVal = parsed && parsed > 0 ? parsed : undefined;
+      const res = await updateQuizMaxTabSwitchesAction(currentQuiz.id, validVal);
+      if (res.success && res.quiz) {
+        setCurrentQuiz(res.quiz);
+        setTabLimitInput(res.quiz.max_tab_switches ? String(res.quiz.max_tab_switches) : "");
+        setTabLimitSaved(true);
+        setTimeout(() => setTabLimitSaved(false), 2500);
+      }
+    } catch (err) {
+      console.error("Failed to save tab limit:", err);
+    } finally {
+      setSavingTabLimit(false);
+    }
+  };
+
+  const handleUnlockCandidate = async (traineeName: string) => {
+    setUnlockingTrainee(traineeName);
+    try {
+      const res = await resetBlockedStudentSessionAction(currentQuiz.id, traineeName);
+      if (res.success && res.session) {
+        setLiveSessions((prev) =>
+          prev.map((s) =>
+            s.trainee_name.toLowerCase() === traineeName.toLowerCase()
+              ? { ...s, status: "in_progress", tab_switches: 0, last_active: new Date().toISOString() }
+              : s
+          )
+        );
+      }
+    } catch (err) {
+      console.error("Failed to unlock candidate:", err);
+    } finally {
+      setUnlockingTrainee(null);
+    }
+  };
+
   const handleCopyLink = (url: string, key: string) => {
     if (typeof navigator !== "undefined" && navigator.clipboard) {
       navigator.clipboard.writeText(url);
@@ -223,6 +275,7 @@ export default function QuizAnalyticsClient({
   const passRate = totalAttendees > 0 ? Math.round((passingCount / totalAttendees) * 100) : 0;
 
   const activeLiveCount = liveSessions.filter((s) => s.status === "in_progress").length;
+  const blockedLiveCount = liveSessions.filter((s) => s.status === "blocked").length;
 
   // Filtered Submissions List
   const filteredAttempts = attempts.filter((attempt) => {
@@ -347,6 +400,40 @@ export default function QuizAnalyticsClient({
               <p className="text-xs text-gray-500 flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5" /> Created on {formatDate(currentQuiz.created_at)}
               </p>
+
+              {/* Inline Tab-Switch Block Limit Config */}
+              <div className="pt-1 flex items-center gap-2 flex-wrap">
+                <div className="inline-flex items-center gap-2 bg-red-50/70 border border-red-200 rounded-xl px-3 py-1.5 text-xs">
+                  <Lock className="w-3.5 h-3.5 text-red-600 shrink-0" />
+                  <span className="font-semibold text-red-900">Tab-Switch Block Limit:</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={50}
+                    value={tabLimitInput}
+                    onChange={(e) => setTabLimitInput(e.target.value)}
+                    placeholder="Off"
+                    className="w-16 bg-white border border-red-300 rounded-lg px-2 py-0.5 text-center font-bold text-red-700 placeholder:text-gray-400 placeholder:font-normal focus:outline-none focus:border-red-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={handleSaveTabLimit}
+                    disabled={savingTabLimit}
+                    className="px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white font-bold text-[11px] transition"
+                  >
+                    {savingTabLimit ? "Saving..." : tabLimitSaved ? "Saved ✓" : "Save"}
+                  </button>
+                  {currentQuiz.max_tab_switches ? (
+                    <span className="text-[11px] text-red-700 font-medium hidden sm:inline">
+                      Blocks at {currentQuiz.max_tab_switches} switch{currentQuiz.max_tab_switches > 1 ? "es" : ""}
+                    </span>
+                  ) : (
+                    <span className="text-[11px] text-gray-500 hidden sm:inline">
+                      Default (auto-submit at 10)
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
 
             {/* Quick Share Link Launchpad */}
@@ -518,6 +605,12 @@ export default function QuizAnalyticsClient({
                 <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-emerald-500" />
               </span>
               <span>Live Classroom Monitor ({activeLiveCount} Taking Exam)</span>
+              {blockedLiveCount > 0 && (
+                <span className="ml-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-600 text-white text-[11px] font-extrabold animate-pulse">
+                  <Lock className="w-3 h-3" />
+                  {blockedLiveCount} Blocked
+                </span>
+              )}
             </button>
           </div>
 
@@ -766,6 +859,7 @@ export default function QuizAnalyticsClient({
                 <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                   {liveSessions.map((session) => {
                     const isSubmitted = session.status === "submitted";
+                    const isBlocked = session.status === "blocked";
                     const pct =
                       session.total_questions > 0
                         ? Math.round((session.answered_count / session.total_questions) * 100)
@@ -775,7 +869,9 @@ export default function QuizAnalyticsClient({
                       <div
                         key={session.id}
                         className={`p-5 rounded-2xl border transition bg-white shadow-sm flex flex-col justify-between space-y-4 ${
-                          isSubmitted
+                          isBlocked
+                            ? "border-red-400 bg-red-50/40 ring-2 ring-red-200"
+                            : isSubmitted
                             ? "border-emerald-200 bg-emerald-50/20"
                             : "border-gray-200 hover:border-blue-300 hover:shadow-md"
                         }`}
@@ -783,13 +879,19 @@ export default function QuizAnalyticsClient({
                         {/* Header: Avatar, Name, Status */}
                         <div className="flex items-start justify-between gap-3">
                           <div className="flex items-center gap-3 min-w-0">
-                            <div className="w-11 h-11 rounded-full bg-blue-50 text-[#0056D2] font-bold text-base flex items-center justify-center border border-blue-200 shrink-0">
+                            <div className={`w-11 h-11 rounded-full font-bold text-base flex items-center justify-center border shrink-0 ${
+                              isBlocked
+                                ? "bg-red-100 text-red-700 border-red-300"
+                                : "bg-blue-50 text-[#0056D2] border-blue-200"
+                            }`}>
                               {session.trainee_name.charAt(0).toUpperCase()}
                             </div>
                             <div className="min-w-0">
                               <h4 className="font-extrabold text-gray-900 text-sm truncate">{session.trainee_name}</h4>
-                              <p className="text-[11px] text-gray-500 mt-0.5">
-                                {session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10)
+                              <p className={`text-[11px] mt-0.5 ${isBlocked ? "text-red-700 font-bold" : "text-gray-500"}`}>
+                                {isBlocked
+                                  ? "🔒 Blocked — Waiting for Admin Reset"
+                                  : session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10)
                                   ? "🚨 Disqualified for Cheating"
                                   : session.auto_submitted
                                   ? "Time expired (Auto-finalized)"
@@ -802,7 +904,9 @@ export default function QuizAnalyticsClient({
 
                           <span
                             className={`text-xs px-2.5 py-1 rounded-full font-bold flex items-center gap-1.5 shrink-0 border ${
-                              session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10)
+                              isBlocked
+                                ? "bg-red-600 text-white border-red-700 font-extrabold"
+                                : session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10)
                                 ? "bg-red-100 text-red-800 border-red-300 font-extrabold"
                                 : session.auto_submitted
                                 ? "bg-purple-100 text-purple-800 border-purple-200"
@@ -811,7 +915,12 @@ export default function QuizAnalyticsClient({
                                 : "bg-blue-50 text-[#0056D2] border-blue-200"
                             }`}
                           >
-                            {session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10) ? (
+                            {isBlocked ? (
+                              <>
+                                <Lock className="w-3.5 h-3.5" />
+                                <span>Blocked</span>
+                              </>
+                            ) : session.auto_submitted_reason === "tab_switches_exceeded" || (session.auto_submitted && (session.tab_switches || 0) >= 10) ? (
                               <>
                                 <ShieldAlert className="w-3.5 h-3.5 text-red-600" />
                                 <span>Disqualified</span>
@@ -834,6 +943,23 @@ export default function QuizAnalyticsClient({
                             )}
                           </span>
                         </div>
+
+                        {/* Admin Reset Button when Candidate is Blocked */}
+                        {isBlocked && (
+                          <button
+                            type="button"
+                            onClick={() => handleUnlockCandidate(session.trainee_name)}
+                            disabled={unlockingTrainee === session.trainee_name}
+                            className="w-full py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-xs shadow-sm transition flex items-center justify-center gap-2"
+                          >
+                            <Unlock className="w-4 h-4" />
+                            <span>
+                              {unlockingTrainee === session.trainee_name
+                                ? "Unlocking Candidate..."
+                                : "Reset & Allow Candidate to Continue"}
+                            </span>
+                          </button>
+                        )}
 
                         {/* Proctoring Warning Badge: Tab-Switches Tracker */}
                         <div>

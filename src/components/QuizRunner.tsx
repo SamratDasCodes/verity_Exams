@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo } from "react";
+import { useState, useEffect, useRef, useMemo, memo, useCallback } from "react";
 import confetti from "canvas-confetti";
 import {
   X,
@@ -28,6 +28,8 @@ import {
   Lightbulb,
   Sliders,
   BookOpen,
+  Lock,
+  RefreshCw,
 } from "lucide-react";
 import {
   submitQuizAttemptAction,
@@ -35,6 +37,8 @@ import {
   checkStudentSessionAction,
   startStudentSessionAction,
   saveStudentProgressAction,
+  blockStudentSessionAction,
+  checkStudentUnlockStatusAction,
 } from "@/app/actions/quiz";
 import { QuizPublic, SubmissionResult, PublicQuestionItem } from "@/lib/types";
 
@@ -42,17 +46,32 @@ interface QuizRunnerProps {
   quiz: QuizPublic;
 }
 
-// Web Audio API synthesizers for proctoring alerts & error sounds
-function playCheatWarningSound() {
+// Reuse a single AudioContext to avoid hitting mobile browser hardware limits (4-6 contexts max)
+let sharedAudioCtx: AudioContext | null = null;
+function getSharedAudioContext(): AudioContext | null {
   try {
+    if (typeof window === "undefined") return null;
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
+    if (!AudioCtx) return null;
+    if (!sharedAudioCtx || sharedAudioCtx.state === "closed") {
+      sharedAudioCtx = new AudioCtx();
     }
+    if (sharedAudioCtx.state === "suspended") {
+      sharedAudioCtx.resume().catch(() => {});
+    }
+    return sharedAudioCtx;
+  } catch {
+    return null;
+  }
+}
+
+// Web Audio API synthesizers for proctoring alerts & error sounds
+function playCheatWarningSound() {
+  try {
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
 
     const now = ctx.currentTime;
     // Dual-tone dissonant alert beep (Tone 1: 587Hz D5 -> Tone 2: 370Hz F#4)
@@ -84,14 +103,8 @@ function playCheatWarningSound() {
 
 function playDisqualificationSound() {
   try {
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
-    const ctx = new AudioCtx();
-    if (ctx.state === "suspended") {
-      ctx.resume().catch(() => {});
-    }
+    const ctx = getSharedAudioContext();
+    if (!ctx) return;
 
     const now = ctx.currentTime;
     const osc = ctx.createOscillator();
@@ -109,6 +122,107 @@ function playDisqualificationSound() {
     console.warn("Could not play disqualification sound:", err);
   }
 }
+
+function formatTimeLeft(sec: number) {
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const hh = h > 0 ? `${h.toString().padStart(2, "0")}:` : "";
+  const mm = m.toString().padStart(2, "0");
+  const ss = s.toString().padStart(2, "0");
+  return `${hh}${mm}:${ss}`;
+}
+
+// Isolated countdown timer so ticking every second ONLY re-renders this tiny badge,
+// never the entire 2,000-line QuizRunner component.
+const ExamTimer = memo(function ExamTimer({
+  initialSeconds,
+  quizId,
+  isDarkMode,
+  onExpire,
+}: {
+  initialSeconds: number;
+  quizId: string;
+  isDarkMode: boolean;
+  onExpire: () => void;
+}) {
+  const [secondsLeft, setSecondsLeft] = useState<number>(initialSeconds);
+  const onExpireRef = useRef(onExpire);
+  const hasExpiredRef = useRef(false);
+  const latestSecondsRef = useRef(initialSeconds);
+
+  onExpireRef.current = onExpire;
+
+  useEffect(() => {
+    setSecondsLeft(initialSeconds);
+    latestSecondsRef.current = initialSeconds;
+    hasExpiredRef.current = false;
+  }, [initialSeconds]);
+
+  useEffect(() => {
+    if (latestSecondsRef.current <= 0) {
+      if (!hasExpiredRef.current) {
+        hasExpiredRef.current = true;
+        onExpireRef.current();
+      }
+      return;
+    }
+
+    let ticksSinceSave = 0;
+    const timer = setInterval(() => {
+      setSecondsLeft((prev) => {
+        if (prev <= 1) {
+          clearInterval(timer);
+          latestSecondsRef.current = 0;
+          try {
+            sessionStorage.setItem(`active_exam_time_${quizId}`, "0");
+          } catch {}
+          if (!hasExpiredRef.current) {
+            hasExpiredRef.current = true;
+            // Defer outside state updater
+            setTimeout(() => onExpireRef.current(), 0);
+          }
+          return 0;
+        }
+        const updated = prev - 1;
+        latestSecondsRef.current = updated;
+        ticksSinceSave += 1;
+        // Write to sessionStorage every 10s instead of every 1s to avoid blocking slow mobile flash storage
+        if (ticksSinceSave >= 10) {
+          ticksSinceSave = 0;
+          try {
+            sessionStorage.setItem(`active_exam_time_${quizId}`, updated.toString());
+          } catch {}
+        }
+        return updated;
+      });
+    }, 1000);
+
+    return () => {
+      clearInterval(timer);
+      try {
+        sessionStorage.setItem(`active_exam_time_${quizId}`, latestSecondsRef.current.toString());
+      } catch {}
+    };
+  }, [quizId, initialSeconds]);
+
+  const isLowTime = secondsLeft < 300;
+
+  return (
+    <div
+      className={`flex items-center space-x-2 px-3 py-1.5 rounded-full border ${
+        isLowTime
+          ? "bg-red-50 border-red-300 text-red-700 font-bold"
+          : isDarkMode
+            ? "bg-slate-800 border-slate-700 text-slate-200 font-medium"
+            : "bg-gray-100 border-gray-200 text-gray-700 font-medium"
+      }`}
+    >
+      <Clock className={`w-4 h-4 shrink-0 ${isLowTime ? "text-red-600" : "text-[#0056D2] dark:text-blue-400"}`} />
+      <span className="text-sm tabular-nums">Time Left: {formatTimeLeft(secondsLeft)}</span>
+    </div>
+  );
+});
 
 export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const isPracticeMode = quiz.mode === "practice";
@@ -160,10 +274,18 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const [instantFeedback, setInstantFeedback] = useState<boolean>(true);
 
   // Tab-Switch & Focus Loss tracking (Anti-Cheat Proctoring)
+  const maxTabSwitchesAllowed =
+    !isPracticeMode && quiz.max_tab_switches && quiz.max_tab_switches > 0
+      ? quiz.max_tab_switches
+      : null;
   const [tabSwitches, setTabSwitches] = useState<number>(0);
   const [tabWarning, setTabWarning] = useState<string | null>(null);
   const [showTabSwitchWarningModal, setShowTabSwitchWarningModal] = useState<boolean>(false);
   const [warningModalSwitches, setWarningModalSwitches] = useState<number>(0);
+  const [isExamBlocked, setIsExamBlocked] = useState<boolean>(false);
+  const [checkingUnlock, setCheckingUnlock] = useState<boolean>(false);
+  const isExamBlockedRef = useRef<boolean>(false);
+  const isUnlockCheckInFlightRef = useRef<boolean>(false);
   const lastSwitchTimestampRef = useRef<number>(0);
   const handleSubmitQuizRef = useRef<(options?: {
     auto_submitted?: boolean;
@@ -196,13 +318,13 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const [checkingSession, setCheckingSession] = useState(false);
 
   // -------------------------------------------------------------
-  // Configurable Exam Timer
+  // Configurable Exam Timer (delegated to memoized ExamTimer component)
   // -------------------------------------------------------------
-  const totalDurationSeconds = (quiz.time_limit_minutes || 0) * 60;
-  const [secondsLeft, setSecondsLeft] = useState<number | null>(() => {
+  const [initialTimerSeconds, setInitialTimerSeconds] = useState<number | null>(() => {
     if (!quiz.time_limit_minutes || quiz.time_limit_minutes <= 0) return null;
     return quiz.time_limit_minutes * 60;
   });
+  const [timerSessionKey, setTimerSessionKey] = useState<number>(0);
 
   // Client-side hydration: safely restore any active exam session from sessionStorage after mount
   useEffect(() => {
@@ -227,10 +349,18 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
         if (savedMarked) setMarkedForReview(JSON.parse(savedMarked));
         const storedSwitches = sessionStorage.getItem(`active_exam_tab_switches_${quiz.id}`);
         if (storedSwitches) setTabSwitches(parseInt(storedSwitches, 10) || 0);
+        const storedBlocked = sessionStorage.getItem(`active_exam_blocked_${quiz.id}`);
+        if (storedBlocked === "true") {
+          setIsExamBlocked(true);
+          isExamBlockedRef.current = true;
+        }
         const storedTime = sessionStorage.getItem(`active_exam_time_${quiz.id}`);
         if (storedTime) {
           const parsedTime = parseInt(storedTime, 10);
-          if (!isNaN(parsedTime) && parsedTime >= 0) setSecondsLeft(parsedTime);
+          if (!isNaN(parsedTime) && parsedTime >= 0) {
+            setInitialTimerSeconds(parsedTime);
+            setTimerSessionKey((k) => k + 1);
+          }
         }
         setStep("in_progress");
       }
@@ -243,6 +373,86 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const unansweredCount = Math.max(0, totalQuestions - answeredCount);
   const markedCount = Object.values(markedForReview).filter(Boolean).length;
   const isMarked = Boolean(markedForReview[currentQuestionIdx]);
+
+  // Refs to keep event listeners & background sync stable without tearing down effects on every click
+  const traineeNameRef = useRef(traineeName);
+  const answeredCountRef = useRef(answeredCount);
+  const totalQuestionsRef = useRef(totalQuestions);
+  const tabSwitchesRef = useRef(tabSwitches);
+  const answersRef = useRef(answers);
+  const currentQuestionIdxRef = useRef(currentQuestionIdx);
+  const examQuestionsRef = useRef(examQuestions);
+
+  traineeNameRef.current = traineeName;
+  answeredCountRef.current = answeredCount;
+  totalQuestionsRef.current = totalQuestions;
+  tabSwitchesRef.current = tabSwitches;
+  answersRef.current = answers;
+  currentQuestionIdxRef.current = currentQuestionIdx;
+  examQuestionsRef.current = examQuestions;
+
+  // Network sync throttling & in-flight guards (prevents Next.js Server Action queue congestion on slow phones)
+  const isProgressSaveInFlightRef = useRef(false);
+  const pendingProgressSaveRef = useRef(false);
+  const progressSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isHeartbeatInFlightRef = useRef(false);
+  const lastServerSyncAtRef = useRef<number>(0);
+  const isSubmittingRef = useRef(false);
+
+  const flushProgressSave = useCallback(async () => {
+    if (isSubmittingRef.current || isExamBlockedRef.current) return;
+    const name = traineeNameRef.current?.trim();
+    if (!name) return;
+
+    if (isProgressSaveInFlightRef.current) {
+      pendingProgressSaveRef.current = true;
+      return;
+    }
+
+    isProgressSaveInFlightRef.current = true;
+    pendingProgressSaveRef.current = false;
+    lastServerSyncAtRef.current = Date.now();
+
+    try {
+      await saveStudentProgressAction(
+        quiz.id,
+        name,
+        currentQuestionIdxRef.current,
+        answersRef.current,
+        examQuestionsRef.current.map((q) => q.originalIndex),
+        tabSwitchesRef.current,
+        isPracticeMode ? "practice" : "exam"
+      );
+    } catch {
+      // Silently ignore transient network blips; next save or submit will persist latest state
+    } finally {
+      isProgressSaveInFlightRef.current = false;
+      if (pendingProgressSaveRef.current && !isSubmittingRef.current) {
+        pendingProgressSaveRef.current = false;
+        setTimeout(() => {
+          flushProgressSave();
+        }, 400);
+      }
+    }
+  }, [quiz.id, isPracticeMode]);
+
+  const scheduleProgressSave = useCallback(() => {
+    if (progressSaveTimerRef.current) {
+      clearTimeout(progressSaveTimerRef.current);
+    }
+    progressSaveTimerRef.current = setTimeout(() => {
+      progressSaveTimerRef.current = null;
+      flushProgressSave();
+    }, 700);
+  }, [flushProgressSave]);
+
+  useEffect(() => {
+    return () => {
+      if (progressSaveTimerRef.current) {
+        clearTimeout(progressSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   // Request Full-Screen
   const requestFullscreenMode = async () => {
@@ -307,10 +517,13 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   }, [step, isPracticeMode]);
 
   // Tab-Switch & Focus Loss Anti-Cheat Tracking (only in strict exam mode)
+  // Uses refs for dynamic values so listeners are never torn down/re-bound on every answer click.
   useEffect(() => {
     if (step !== "in_progress" || isPracticeMode) return;
 
     const handleFocusLoss = () => {
+      if (isExamBlockedRef.current) return;
+
       const now = Date.now();
       // Debounce rapid visibilitychange + blur triggers
       if (now - lastSwitchTimestampRef.current < 1200) return;
@@ -318,14 +531,76 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
 
       setTabSwitches((prev) => {
         const nextCount = prev + 1;
+        tabSwitchesRef.current = nextCount;
         try {
           sessionStorage.setItem(`active_exam_tab_switches_${quiz.id}`, nextCount.toString());
         } catch {}
 
+        // Mode A: Admin configured a custom max_tab_switches block limit
+        if (maxTabSwitchesAllowed !== null) {
+          if (nextCount >= maxTabSwitchesAllowed) {
+            playDisqualificationSound();
+            setShowTabSwitchWarningModal(false);
+            setIsExamBlocked(true);
+            isExamBlockedRef.current = true;
+            try {
+              sessionStorage.setItem(`active_exam_blocked_${quiz.id}`, "true");
+            } catch {}
+
+            if (progressSaveTimerRef.current) {
+              clearTimeout(progressSaveTimerRef.current);
+              progressSaveTimerRef.current = null;
+            }
+            const currentName = traineeNameRef.current;
+            if (currentName) {
+              blockStudentSessionAction(
+                quiz.id,
+                currentName,
+                currentQuestionIdxRef.current,
+                answersRef.current,
+                examQuestionsRef.current.map((q) => q.originalIndex),
+                nextCount
+              ).catch(() => {});
+            }
+            return nextCount;
+          }
+
+          const remaining = maxTabSwitchesAllowed - nextCount;
+          setTabWarning(
+            `⚠️ Tab switch #${nextCount} of ${maxTabSwitchesAllowed} detected! ${remaining} more will block your exam until admin resets it.`
+          );
+          setTimeout(() => setTabWarning(null), 5000);
+
+          if (remaining === 1) {
+            playCheatWarningSound();
+            setWarningModalSwitches(nextCount);
+            setShowTabSwitchWarningModal(true);
+          }
+
+          const currentName = traineeNameRef.current;
+          if (currentName && !isHeartbeatInFlightRef.current) {
+            isHeartbeatInFlightRef.current = true;
+            lastServerSyncAtRef.current = Date.now();
+            recordStudentHeartbeatAction(
+              quiz.id,
+              currentName,
+              answeredCountRef.current,
+              totalQuestionsRef.current,
+              "in_progress",
+              nextCount
+            )
+              .catch(() => {})
+              .finally(() => {
+                isHeartbeatInFlightRef.current = false;
+              });
+          }
+          return nextCount;
+        }
+
+        // Mode B: Default proctoring thresholds (warn at 5+, auto-submit at 10)
         setTabWarning(`⚠️ Attention: Tab switch detected (#${nextCount})! This incident has been logged for the proctor.`);
         setTimeout(() => setTabWarning(null), 5000);
 
-        // Proctoring violation thresholds
         if (nextCount >= 10) {
           // Crossed 10 tab switches: auto-submit for cheating
           playDisqualificationSound();
@@ -342,16 +617,23 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
           setShowTabSwitchWarningModal(true);
         }
 
-        // Instantly notify proctor live
-        if (traineeName) {
+        // Notify proctor live (only if not disqualified, since submitQuizAttemptAction handles submitted state)
+        const currentName = traineeNameRef.current;
+        if (currentName && nextCount < 10 && !isHeartbeatInFlightRef.current) {
+          isHeartbeatInFlightRef.current = true;
+          lastServerSyncAtRef.current = Date.now();
           recordStudentHeartbeatAction(
             quiz.id,
-            traineeName,
-            answeredCount,
-            totalQuestions,
-            nextCount >= 10 ? "submitted" : "in_progress",
+            currentName,
+            answeredCountRef.current,
+            totalQuestionsRef.current,
+            "in_progress",
             nextCount
-          );
+          )
+            .catch(() => {})
+            .finally(() => {
+              isHeartbeatInFlightRef.current = false;
+            });
         }
         return nextCount;
       });
@@ -380,92 +662,89 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleWindowBlur);
     };
-  }, [step, isPracticeMode, quiz.id, traineeName, answeredCount, totalQuestions]);
+  }, [step, isPracticeMode, quiz.id, maxTabSwitchesAllowed]);
 
-  // Timer countdown & Auto-submit
-  useEffect(() => {
-    if (step !== "in_progress" || secondsLeft === null) return;
-
-    if (secondsLeft <= 0) {
-      handleSubmitQuizRef.current({
-        auto_submitted: true,
-        auto_submitted_reason: "time_expired",
-      });
-      return;
-    }
-
-    const timer = setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev === null || prev <= 1) {
-          clearInterval(timer);
-          handleSubmitQuiz();
-          return 0;
-        }
-        const updated = prev - 1;
+  // Poll server every 5 seconds while exam is blocked to automatically resume once admin resets it
+  const checkIfUnlocked = useCallback(async (isManual = false) => {
+    const currentName = traineeNameRef.current?.trim();
+    if (!currentName || isUnlockCheckInFlightRef.current) return;
+    isUnlockCheckInFlightRef.current = true;
+    if (isManual) setCheckingUnlock(true);
+    try {
+      const res = await checkStudentUnlockStatusAction(quiz.id, currentName);
+      if (res.success && res.unlocked) {
+        setIsExamBlocked(false);
+        isExamBlockedRef.current = false;
+        setTabSwitches(res.tabSwitches ?? 0);
+        tabSwitchesRef.current = res.tabSwitches ?? 0;
         try {
-          sessionStorage.setItem(`active_exam_time_${quiz.id}`, updated.toString());
+          sessionStorage.removeItem(`active_exam_blocked_${quiz.id}`);
+          sessionStorage.setItem(`active_exam_tab_switches_${quiz.id}`, String(res.tabSwitches ?? 0));
         } catch {}
-        return updated;
-      });
-    }, 1000);
+        setResumedNotice("✅ Your exam has been reset and unlocked by the administrator. You may continue.");
+        setTimeout(() => setResumedNotice(null), 6000);
+        requestFullscreenMode().catch(() => {});
+      }
+    } catch {
+      // Ignore transient network errors while polling
+    } finally {
+      isUnlockCheckInFlightRef.current = false;
+      if (isManual) setCheckingUnlock(false);
+    }
+  }, [quiz.id]);
 
-    return () => clearInterval(timer);
-  }, [step, secondsLeft]);
-
-  // Live Proctoring Heartbeat: pings progress every 6 seconds
   useEffect(() => {
-    if (step !== "in_progress" || !traineeName) return;
+    if (step !== "in_progress" || !isExamBlocked) return;
+    const poll = setInterval(() => {
+      checkIfUnlocked(false);
+    }, 5000);
+    return () => clearInterval(poll);
+  }, [step, isExamBlocked, checkIfUnlocked]);
 
-    // Initial ping
-    recordStudentHeartbeatAction(
-      quiz.id,
-      traineeName,
-      answeredCount,
-      totalQuestions,
-      "in_progress",
-      tabSwitches
-    );
+  // Live Proctoring Heartbeat: pings progress every 25 seconds (guarded against overlap & skipped if recently synced)
+  useEffect(() => {
+    if (step !== "in_progress") return;
 
-    const heartbeatTimer = setInterval(() => {
+    const sendHeartbeat = () => {
+      const currentName = traineeNameRef.current?.trim();
+      if (!currentName || isSubmittingRef.current || isExamBlockedRef.current || isHeartbeatInFlightRef.current) return;
+      // Skip if a progress save already synced with the server within the last 12 seconds
+      if (Date.now() - lastServerSyncAtRef.current < 12000) return;
+
+      isHeartbeatInFlightRef.current = true;
+      lastServerSyncAtRef.current = Date.now();
       recordStudentHeartbeatAction(
         quiz.id,
-        traineeName,
-        answeredCount,
-        totalQuestions,
+        currentName,
+        answeredCountRef.current,
+        totalQuestionsRef.current,
         "in_progress",
-        tabSwitches
-      );
-    }, 6000);
+        tabSwitchesRef.current
+      )
+        .catch(() => {})
+        .finally(() => {
+          isHeartbeatInFlightRef.current = false;
+        });
+    };
 
+    const heartbeatTimer = setInterval(sendHeartbeat, 25000);
     return () => clearInterval(heartbeatTimer);
-  }, [step, traineeName, answeredCount, totalQuestions, quiz.id, tabSwitches]);
+  }, [step, quiz.id]);
 
-  // Trigger confetti upon completion
+  // Trigger lightweight confetti burst upon completion (respects reduced-motion & avoids 60fps rAF loop on old phones)
   useEffect(() => {
     if (step === "completed" && submissionResult) {
-      const end = Date.now() + 1.5 * 1000;
-      const colors = ["#0056D2", "#10b981", "#f59e0b", "#d9534f"];
-
-      (function frame() {
-        confetti({
-          particleCount: 3,
-          angle: 60,
-          spread: 55,
-          origin: { x: 0 },
-          colors,
-        });
-        confetti({
-          particleCount: 3,
-          angle: 120,
-          spread: 55,
-          origin: { x: 1 },
-          colors,
-        });
-
-        if (Date.now() < end) {
-          requestAnimationFrame(frame);
+      try {
+        if (window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+          return;
         }
-      })();
+        confetti({
+          particleCount: 45,
+          spread: 65,
+          origin: { y: 0.6 },
+          colors: ["#0056D2", "#10b981", "#f59e0b", "#d9534f"],
+        });
+      } catch {}
     }
   }, [step, submissionResult]);
 
@@ -497,8 +776,9 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
         }
       }
 
-      if (checkRes.status === "in_progress" && checkRes.session) {
+      if ((checkRes.status === "in_progress" || checkRes.status === "blocked") && checkRes.session) {
         const sess = checkRes.session;
+        const isSessionBlocked = checkRes.status === "blocked" || sess.status === "blocked";
         if (sess.served_indices && sess.served_indices.length > 0) {
           const qMap = new Map(quiz.questions.map((q) => [q.originalIndex, q]));
           const restored = sess.served_indices
@@ -517,26 +797,39 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
         );
         setCurrentQuestionIdx(restoredIdx);
         setTabSwitches(sess.tab_switches || 0);
+        tabSwitchesRef.current = sess.tab_switches || 0;
 
         if (checkRes.secondsLeft !== undefined) {
-          setSecondsLeft(checkRes.secondsLeft);
+          setInitialTimerSeconds(checkRes.secondsLeft);
+          setTimerSessionKey((k) => k + 1);
         }
+
+        setIsExamBlocked(isSessionBlocked);
+        isExamBlockedRef.current = isSessionBlocked;
 
         try {
           sessionStorage.setItem(`active_exam_name_${quiz.id}`, cleanName);
           sessionStorage.setItem(`active_exam_step_${quiz.id}`, "in_progress");
           sessionStorage.setItem(`active_exam_answers_${quiz.id}`, JSON.stringify(restoredAnswers));
+          sessionStorage.setItem(`active_exam_tab_switches_${quiz.id}`, String(sess.tab_switches || 0));
+          if (isSessionBlocked) {
+            sessionStorage.setItem(`active_exam_blocked_${quiz.id}`, "true");
+          } else {
+            sessionStorage.removeItem(`active_exam_blocked_${quiz.id}`);
+          }
           if (checkRes.secondsLeft !== undefined) {
             sessionStorage.setItem(`active_exam_time_${quiz.id}`, checkRes.secondsLeft.toString());
           }
         } catch {}
 
-        setResumedNotice(checkRes.message || `Resumed session for ${cleanName}.`);
-        setTimeout(() => setResumedNotice(null), 8000);
-        requestFullscreenMode().catch(() => {});
+        if (!isSessionBlocked) {
+          setResumedNotice(checkRes.message || `Resumed session for ${cleanName}.`);
+          setTimeout(() => setResumedNotice(null), 8000);
+          requestFullscreenMode().catch(() => {});
+        }
         setStep("in_progress");
         if (typeof window !== "undefined") {
-          window.scrollTo({ top: 0, behavior: "smooth" });
+          window.scrollTo(0, 0);
         }
         setCheckingSession(false);
         return;
@@ -712,22 +1005,15 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
       ...answers,
       [currentQuestionIdx]: option,
     };
+    answersRef.current = updated;
     setAnswers(updated);
     try {
       sessionStorage.setItem(`active_exam_answers_${quiz.id}`, JSON.stringify(updated));
     } catch {}
 
-    // Persist to server on option select
+    // Debounced persist to server (prevents overlapping Server Actions when user clicks quickly)
     if (traineeName) {
-      saveStudentProgressAction(
-        quiz.id,
-        traineeName,
-        currentQuestionIdx,
-        updated,
-        examQuestions.map((q) => q.originalIndex),
-        tabSwitches,
-        isPracticeMode ? "practice" : "exam"
-      );
+      scheduleProgressSave();
     }
   };
 
@@ -747,22 +1033,15 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const handleNext = () => {
     if (currentQuestionIdx < totalQuestions - 1) {
       const nextIdx = currentQuestionIdx + 1;
+      currentQuestionIdxRef.current = nextIdx;
       setCurrentQuestionIdx(nextIdx);
       if (typeof window !== "undefined") {
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        window.scrollTo(0, 0);
       }
 
-      // Persist answers on next for future access
+      // Debounced persist on next for future access
       if (traineeName) {
-        saveStudentProgressAction(
-          quiz.id,
-          traineeName,
-          nextIdx,
-          answers,
-          examQuestions.map((q) => q.originalIndex),
-          tabSwitches,
-          isPracticeMode ? "practice" : "exam"
-        );
+        scheduleProgressSave();
       }
     }
   };
@@ -770,21 +1049,14 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
   const handlePrev = () => {
     if (currentQuestionIdx > 0) {
       const prevIdx = currentQuestionIdx - 1;
+      currentQuestionIdxRef.current = prevIdx;
       setCurrentQuestionIdx(prevIdx);
       if (typeof window !== "undefined") {
-        window.scrollTo({ top: 0, behavior: "smooth" });
+        window.scrollTo(0, 0);
       }
 
       if (traineeName) {
-        saveStudentProgressAction(
-          quiz.id,
-          traineeName,
-          prevIdx,
-          answers,
-          examQuestions.map((q) => q.originalIndex),
-          tabSwitches,
-          isPracticeMode ? "practice" : "exam"
-        );
+        scheduleProgressSave();
       }
     }
   };
@@ -794,6 +1066,16 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
     auto_submitted_reason?: "time_expired" | "tab_switches_exceeded";
     customTabSwitches?: number;
   }) => {
+    if (isSubmittingRef.current) return;
+    isSubmittingRef.current = true;
+
+    // Cancel any pending debounced progress save so submission is never queued behind it
+    if (progressSaveTimerRef.current) {
+      clearTimeout(progressSaveTimerRef.current);
+      progressSaveTimerRef.current = null;
+    }
+    pendingProgressSaveRef.current = false;
+
     setIsReviewModalOpen(false);
     setShowTabSwitchWarningModal(false);
     setSubmitError(null);
@@ -801,14 +1083,14 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
 
     const isAuto = Boolean(options?.auto_submitted);
     const autoReason = options?.auto_submitted_reason;
-    const finalSwitches = options?.customTabSwitches !== undefined ? options.customTabSwitches : tabSwitches;
+    const finalSwitches = options?.customTabSwitches !== undefined ? options.customTabSwitches : tabSwitchesRef.current;
 
     try {
-      const servedIndices = examQuestions.map((q) => q.originalIndex);
+      const servedIndices = examQuestionsRef.current.map((q) => q.originalIndex);
       const res = await submitQuizAttemptAction(
         quiz.id,
-        traineeName,
-        answers,
+        traineeNameRef.current,
+        answersRef.current,
         servedIndices,
         finalSwitches,
         isPracticeMode ? "practice" : "exam",
@@ -832,12 +1114,16 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
           sessionStorage.removeItem(`active_exam_step_${quiz.id}`);
           sessionStorage.removeItem(`active_exam_time_${quiz.id}`);
           sessionStorage.removeItem(`active_exam_tab_switches_${quiz.id}`);
+          sessionStorage.removeItem(`active_exam_blocked_${quiz.id}`);
         } catch {}
+
+        setIsExamBlocked(false);
+        isExamBlockedRef.current = false;
 
         setSubmissionResult(res.result);
         setStep("completed");
         if (typeof window !== "undefined") {
-          window.scrollTo({ top: 0, behavior: "smooth" });
+          window.scrollTo(0, 0);
         }
       } else {
         setSubmitError(res.error || "Failed to submit your answers.");
@@ -845,11 +1131,19 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
     } catch {
       setSubmitError("Network error while submitting. Please try again.");
     } finally {
+      isSubmittingRef.current = false;
       setSubmitting(false);
     }
   };
 
   handleSubmitQuizRef.current = handleSubmitQuiz;
+
+  const handleTimerExpire = useCallback(() => {
+    handleSubmitQuizRef.current({
+      auto_submitted: true,
+      auto_submitted_reason: "time_expired",
+    });
+  }, []);
 
   const handleRetake = () => {
     try {
@@ -860,34 +1154,24 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
       sessionStorage.removeItem(`active_exam_step_${quiz.id}`);
       sessionStorage.removeItem(`active_exam_time_${quiz.id}`);
       sessionStorage.removeItem(`active_exam_tab_switches_${quiz.id}`);
+      sessionStorage.removeItem(`active_exam_blocked_${quiz.id}`);
     } catch {}
     setTabSwitches(0);
+    tabSwitchesRef.current = 0;
+    setIsExamBlocked(false);
+    isExamBlockedRef.current = false;
     setExamQuestions(quiz.questions);
     setAnswers({});
     setMarkedForReview({});
     setCurrentQuestionIdx(0);
     setSubmissionResult(null);
-    setSecondsLeft(quiz.time_limit_minutes ? quiz.time_limit_minutes * 60 : null);
+    setInitialTimerSeconds(quiz.time_limit_minutes ? quiz.time_limit_minutes * 60 : null);
+    setTimerSessionKey((k) => k + 1);
     setStep("name_prompt");
     if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo(0, 0);
     }
   };
-
-  const formatTimeLeft = (sec: number) => {
-    const h = Math.floor(sec / 3600);
-    const m = Math.floor((sec % 3600) / 60);
-    const s = sec % 60;
-    const hh = h > 0 ? `${h.toString().padStart(2, "0")}:` : "";
-    const mm = m.toString().padStart(2, "0");
-    const ss = s.toString().padStart(2, "0");
-    return `${hh}${mm}:${ss}`;
-  };
-
-  const timeProgressPct =
-    totalDurationSeconds > 0 && secondsLeft !== null
-      ? Math.max(0, Math.min(100, Math.round((secondsLeft / totalDurationSeconds) * 100)))
-      : 100;
 
   // -------------------------------------------------------------
   // STAGE 1: Trainee Name Prompt (Full-Screen Entrance)
@@ -1299,7 +1583,7 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
       <div className={`antialiased min-h-screen flex flex-col transition-colors duration-200 ${isDarkMode ? "bg-slate-950 text-slate-100" : "bg-[#f3f4f6] text-gray-800"}`}>
         {/* Anti-refresh Warning Toast */}
         {refreshWarning && (
-          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-red-600 text-white px-5 py-2.5 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs sm:text-sm font-semibold border border-red-700 animate-bounce">
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-red-600 text-white px-5 py-2.5 rounded-xl shadow-2xl flex items-center gap-2.5 text-xs sm:text-sm font-semibold border border-red-700">
             <AlertTriangle className="w-5 h-5 text-yellow-300 shrink-0" />
             <span>Page refresh is disabled during the exam! Please continue answering your questions.</span>
           </div>
@@ -1307,7 +1591,7 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
 
         {/* Resumed Session Welcome Toast */}
         {resumedNotice && (
-          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-xs sm:text-sm font-semibold border border-emerald-700 animate-bounce max-w-md w-[90%]">
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-emerald-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-xs sm:text-sm font-semibold border border-emerald-700 max-w-md w-[90%]">
             <CheckCircle2 className="w-5 h-5 text-emerald-200 shrink-0" />
             <span>{resumedNotice}</span>
           </div>
@@ -1315,7 +1599,7 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
 
         {/* Tab-Switch Anti-Cheat Warning Toast */}
         {tabWarning && (
-          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-amber-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-xs sm:text-sm font-semibold border border-amber-700 animate-bounce max-w-md w-[90%]">
+          <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-amber-600 text-white px-5 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-xs sm:text-sm font-semibold border border-amber-700 max-w-md w-[90%]">
             <ShieldAlert className="w-5 h-5 text-amber-200 shrink-0" />
             <span>{tabWarning}</span>
           </div>
@@ -1432,25 +1716,14 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
                   Practice Drill • Question {currentQuestionIdx + 1} of {totalQuestions}
                 </span>
               </div>
-            ) : secondsLeft !== null ? (
-              <div
-                className={`flex items-center space-x-2.5 px-3 py-1.5 rounded-full border transition ${
-                  secondsLeft < 300
-                    ? "bg-red-50 border-red-200 text-red-700 font-bold animate-pulse"
-                    : isDarkMode
-                      ? "bg-slate-800 border-slate-700 text-slate-200 font-medium"
-                      : "bg-gray-100 border-gray-200 text-gray-700 font-medium"
-                }`}
-              >
-                <div
-                  className="progress-circle"
-                  style={{
-                    background: `conic-gradient(#d9534f ${timeProgressPct}%, ${isDarkMode ? "#334155" : "#e5e7eb"} 0)`,
-                  }}
-                  title="Time Remaining"
-                />
-                <span className="text-sm">Time Left: {formatTimeLeft(secondsLeft)}</span>
-              </div>
+            ) : initialTimerSeconds !== null ? (
+              <ExamTimer
+                key={`${quiz.id}-${timerSessionKey}`}
+                initialSeconds={initialTimerSeconds}
+                quizId={quiz.id}
+                isDarkMode={isDarkMode}
+                onExpire={handleTimerExpire}
+              />
             ) : (
               <div className={`flex items-center space-x-3 px-3 py-1.5 rounded-full border ${
                 isDarkMode ? "bg-slate-800 border-slate-700 text-slate-200" : "bg-gray-100 border-gray-200 text-gray-700"
@@ -1726,82 +1999,77 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
             </button>
           </div>
 
-          <div className="p-4 flex-grow overflow-y-auto">
-            <div className="grid grid-cols-4 gap-3">
-              {examQuestions.map((_, i) => {
-                const isCurrent = i === currentQuestionIdx;
-                const isAnswered = answers[i] !== undefined;
-                const isMarkedReview = markedForReview[i] === true;
+          {isDrawerOpen && (
+            <div className="p-4 flex-grow overflow-y-auto">
+              <div className="grid grid-cols-4 gap-3">
+                {examQuestions.map((_, i) => {
+                  const isCurrent = i === currentQuestionIdx;
+                  const isAnswered = answers[i] !== undefined;
+                  const isMarkedReview = markedForReview[i] === true;
 
-                let btnClass = isDarkMode
-                  ? "bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700"
-                  : "bg-gray-100 border border-gray-300 text-gray-700 hover:bg-gray-200";
+                  let btnClass = isDarkMode
+                    ? "bg-slate-800 border border-slate-700 text-slate-300 hover:bg-slate-700"
+                    : "bg-gray-100 border border-gray-300 text-gray-700 hover:bg-gray-200";
 
-                if (isCurrent) {
-                  btnClass = "bg-[#0056D2] text-white shadow-md";
-                } else if (isMarkedReview) {
-                  btnClass = "bg-yellow-400 text-gray-900 font-bold shadow-sm";
-                } else if (isAnswered) {
-                  btnClass = "bg-green-500 text-white";
-                }
+                  if (isCurrent) {
+                    btnClass = "bg-[#0056D2] text-white shadow-md";
+                  } else if (isMarkedReview) {
+                    btnClass = "bg-yellow-400 text-gray-900 font-bold shadow-sm";
+                  } else if (isAnswered) {
+                    btnClass = "bg-green-500 text-white";
+                  }
 
-                return (
-                  <button
-                    key={i}
-                    onClick={() => {
-                      setCurrentQuestionIdx(i);
-                      setIsDrawerOpen(false);
-                      if (typeof window !== "undefined") {
-                        window.scrollTo({ top: 0, behavior: "smooth" });
-                      }
-                      if (traineeName) {
-                        saveStudentProgressAction(
-                          quiz.id,
-                          traineeName,
-                          i,
-                          answers,
-                          examQuestions.map((q) => q.originalIndex),
-                          tabSwitches,
-                          isPracticeMode ? "practice" : "exam"
-                        );
-                      }
-                    }}
-                    className={`w-10 h-10 rounded-full flex items-center justify-center font-medium text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-300 ${btnClass}`}
-                  >
-                    {i + 1}
-                  </button>
-                );
-              })}
-            </div>
+                  return (
+                    <button
+                      key={i}
+                      onClick={() => {
+                        currentQuestionIdxRef.current = i;
+                        setCurrentQuestionIdx(i);
+                        setIsDrawerOpen(false);
+                        if (typeof window !== "undefined") {
+                          window.scrollTo(0, 0);
+                        }
+                        if (traineeName) {
+                          scheduleProgressSave();
+                        }
+                      }}
+                      className={`w-10 h-10 rounded-full flex items-center justify-center font-medium text-sm transition-colors focus:outline-none focus:ring-2 focus:ring-blue-300 ${btnClass}`}
+                    >
+                      {i + 1}
+                    </button>
+                  );
+                })}
+              </div>
 
-            <div className={`mt-8 border-t pt-4 ${isDarkMode ? "border-slate-800" : "border-gray-200"}`}>
-              <h4 className={`text-sm font-semibold mb-2 uppercase tracking-wide ${isDarkMode ? "text-slate-400" : "text-gray-500"}`}>
-                Legend
-              </h4>
-              <div className="space-y-2 text-sm">
-                <div className="flex items-center">
-                  <div className="w-4 h-4 bg-[#0056D2] rounded-full mr-2" /> Current
-                </div>
-                <div className="flex items-center">
-                  <div className="w-4 h-4 bg-green-500 rounded-full mr-2" /> Answered
-                </div>
-                <div className="flex items-center">
-                  <div className={`w-4 h-4 rounded-full mr-2 border ${isDarkMode ? "bg-slate-800 border-slate-700" : "bg-gray-200 border-gray-300"}`} />{" "}
-                  Unanswered
-                </div>
-                <div className="flex items-center">
-                  <div className="w-4 h-4 bg-yellow-400 rounded-full mr-2" /> Marked for Review
+              <div className={`mt-8 border-t pt-4 ${isDarkMode ? "border-slate-800" : "border-gray-200"}`}>
+                <h4 className={`text-sm font-semibold mb-2 uppercase tracking-wide ${isDarkMode ? "text-slate-400" : "text-gray-500"}`}>
+                  Legend
+                </h4>
+                <div className="space-y-2 text-sm">
+                  <div className="flex items-center">
+                    <div className="w-4 h-4 bg-[#0056D2] rounded-full mr-2" /> Current
+                  </div>
+                  <div className="flex items-center">
+                    <div className="w-4 h-4 bg-green-500 rounded-full mr-2" /> Answered
+                  </div>
+                  <div className="flex items-center">
+                    <div className={`w-4 h-4 rounded-full mr-2 border ${isDarkMode ? "bg-slate-800 border-slate-700" : "bg-gray-200 border-gray-300"}`} />{" "}
+                    Unanswered
+                  </div>
+                  <div className="flex items-center">
+                    <div className="w-4 h-4 bg-yellow-400 rounded-full mr-2" /> Marked for Review
+                  </div>
                 </div>
               </div>
             </div>
-          </div>
+          )}
         </div>
 
         {/* ------------------------------------------------------------- */}
         {/* Pre-Submission Review Summary Modal */}
         {/* ------------------------------------------------------------- */}
         {isReviewModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-scale-in">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70">
             <div className={`w-full max-w-md border rounded-2xl shadow-2xl p-6 sm:p-8 space-y-6 transition-colors ${
               isDarkMode ? "bg-slate-900 border-slate-800 text-slate-100" : "bg-white border-gray-200 text-gray-800"
             }`}>
@@ -1899,7 +2167,7 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
 
         {/* Tab Switch Excessive Warning Modal (> 5 switches) */}
         {showTabSwitchWarningModal && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/75 backdrop-blur-sm animate-scale-in">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80">
             <div className={`w-full max-w-md rounded-2xl border-2 shadow-2xl p-6 space-y-4 text-center transition-colors ${
               isDarkMode
                 ? "bg-slate-900 border-red-500/80 text-white"
@@ -1924,14 +2192,22 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
                 <div className="flex items-center justify-between text-xs font-bold border-b pb-2 border-red-200 dark:border-red-900/60">
                   <span>Incidents Recorded:</span>
                   <span className="text-red-600 dark:text-red-400 font-extrabold text-sm">
-                    {warningModalSwitches} of 10 Maximum Switches
+                    {warningModalSwitches} of {maxTabSwitchesAllowed ?? 10} Maximum Switches
                   </span>
                 </div>
                 <p className="text-xs leading-relaxed text-gray-700 dark:text-slate-300">
                   You have switched tabs or lost window focus <strong>{warningModalSwitches} times</strong>.
                 </p>
                 <div className="p-2.5 rounded-lg bg-red-500/10 border border-red-500/30 text-xs font-semibold text-red-700 dark:text-red-300">
-                  ⚠️ <strong>CRITICAL WARNING:</strong> Crossing <strong>10 tab switches</strong> will immediately terminate your assessment and automatically submit your exam marked as <strong>Disqualified for Cheating</strong>.
+                  {maxTabSwitchesAllowed !== null ? (
+                    <>
+                      ⚠️ <strong>FINAL WARNING:</strong> Reaching <strong>{maxTabSwitchesAllowed} tab switches</strong> will immediately <strong>block your examination</strong>. You will not be able to continue until the administrator resets your session.
+                    </>
+                  ) : (
+                    <>
+                      ⚠️ <strong>CRITICAL WARNING:</strong> Crossing <strong>10 tab switches</strong> will immediately terminate your assessment and automatically submit your exam marked as <strong>Disqualified for Cheating</strong>.
+                    </>
+                  )}
                 </div>
               </div>
 
@@ -1946,6 +2222,61 @@ export default function QuizRunner({ quiz }: QuizRunnerProps) {
                 <span>I Understand — Return to Assessment</span>
                 <ArrowRight className="w-4 h-4" />
               </button>
+            </div>
+          </div>
+        )}
+
+        {/* Full-Screen Exam Blocked Overlay (Admin Reset Required) */}
+        {isExamBlocked && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/95">
+            <div className={`w-full max-w-md rounded-2xl border-2 shadow-2xl p-6 sm:p-8 space-y-5 text-center ${
+              isDarkMode
+                ? "bg-slate-900 border-red-500 text-white"
+                : "bg-white border-red-500 text-gray-900"
+            }`}>
+              <div className="w-16 h-16 rounded-2xl mx-auto flex items-center justify-center bg-red-100 dark:bg-red-950/60 text-red-600 dark:text-red-400 border border-red-200 dark:border-red-800">
+                <Lock className="w-9 h-9" />
+              </div>
+
+              <div>
+                <span className="inline-block px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-300 border border-red-300 dark:border-red-800 mb-2">
+                  Examination Blocked
+                </span>
+                <h3 className="text-xl font-black text-red-600 dark:text-red-400">
+                  Tab Switch Limit Exceeded
+                </h3>
+              </div>
+
+              <div className={`p-4 rounded-xl border text-sm text-left space-y-2.5 ${
+                isDarkMode ? "bg-slate-950 border-red-900/50 text-slate-200" : "bg-red-50/70 border-red-200 text-gray-800"
+              }`}>
+                <div className="flex items-center justify-between text-xs font-bold border-b pb-2 border-red-200 dark:border-red-900/60">
+                  <span>Recorded Tab Switches:</span>
+                  <span className="text-red-600 dark:text-red-400 font-extrabold text-sm">
+                    {tabSwitches} / {maxTabSwitchesAllowed ?? tabSwitches} Allowed
+                  </span>
+                </div>
+                <p className="text-xs leading-relaxed">
+                  Your exam has been locked because you exceeded the maximum number of tab changes permitted by your administrator. Your answers up to this point are safely saved.
+                </p>
+                <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs font-semibold text-amber-800 dark:text-amber-300">
+                  Please contact your <strong>Exam Administrator / Proctor</strong> to reset your session. Once unlocked, this screen will clear automatically and you can continue answering.
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => checkIfUnlocked(true)}
+                disabled={checkingUnlock}
+                className="w-full py-3.5 px-4 rounded-xl bg-[#0056D2] hover:bg-[#0045A8] disabled:opacity-60 text-white font-bold text-sm shadow-lg transition flex items-center justify-center gap-2"
+              >
+                <RefreshCw className={`w-4 h-4 ${checkingUnlock ? "animate-spin" : ""}`} />
+                <span>{checkingUnlock ? "Checking Status..." : "Check Reset Status & Continue"}</span>
+              </button>
+
+              <p className="text-[11px] text-gray-400">
+                Automatically checking for administrator unlock every 5 seconds...
+              </p>
             </div>
           </div>
         )}

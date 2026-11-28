@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS quizzes (
 -- Migration support for existing databases:
 ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS category TEXT;
 ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS tags TEXT[] DEFAULT '{}';
+ALTER TABLE quizzes ADD COLUMN IF NOT EXISTS max_tab_switches INT;
 
 -- 3. Attempts Table
 -- Stores individual trainee submissions, linked by quiz_id foreign key.

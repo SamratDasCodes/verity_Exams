@@ -14,12 +14,14 @@ import {
   fetchLiveStudentSessions,
   updateQuizHeaderImage,
   updateQuizCategoryAndTags,
+  updateQuizMaxTabSwitches,
   deleteQuiz,
   deleteAttempt,
   clearAttemptsForQuiz,
   fetchStudentAttempt,
   fetchStudentActiveSession,
   saveStudentSessionProgress,
+  resetBlockedStudentSession,
   autoFinalizeExpiredSessions,
 } from "@/lib/supabase/db";
 import {
@@ -40,7 +42,8 @@ export async function createQuizAction(
   rawJsonText: string,
   headerImageUrl?: string,
   category?: string,
-  tags?: string[]
+  tags?: string[],
+  maxTabSwitches?: number
 ): Promise<{ success: boolean; quiz?: Quiz; error?: string }> {
   const isAuth = await isAuthenticated();
   if (!isAuth) {
@@ -60,13 +63,15 @@ export async function createQuizAction(
   try {
     const cleanCategory = category?.trim() || undefined;
     const cleanTags = tags && tags.length > 0 ? tags.map((t) => t.trim()).filter(Boolean) : undefined;
+    const cleanMaxSwitches = maxTabSwitches && maxTabSwitches > 0 ? Math.floor(maxTabSwitches) : undefined;
     const createdQuiz = await insertQuiz(
       cleanTitle,
       validation.data,
       headerImageUrl?.trim() || undefined,
       undefined,
       cleanCategory,
-      cleanTags
+      cleanTags,
+      cleanMaxSwitches
     );
     try {
       revalidatePath("/dashboard");
@@ -77,6 +82,31 @@ export async function createQuizAction(
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Database error";
     return { success: false, error: `Failed to save quiz: ${message}` };
+  }
+}
+
+// 1d. Update Max Tab Switches Before Block (Admin only)
+export async function updateQuizMaxTabSwitchesAction(
+  quizId: string,
+  maxTabSwitches?: number
+): Promise<{ success: boolean; quiz?: Quiz; error?: string }> {
+  const isAuth = await isAuthenticated();
+  if (!isAuth) {
+    return { success: false, error: "Unauthorized. Please log in with the admin PIN." };
+  }
+
+  try {
+    const cleanLimit = maxTabSwitches && maxTabSwitches > 0 ? Math.floor(maxTabSwitches) : undefined;
+    const updated = await updateQuizMaxTabSwitches(quizId, cleanLimit);
+    try {
+      revalidatePath("/dashboard");
+      revalidatePath(`/dashboard/analytics/${quizId}`);
+      revalidatePath(`/quiz/${quizId}`);
+    } catch {}
+    return { success: true, quiz: updated };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Database error";
+    return { success: false, error: `Failed to update tab switch limit: ${message}` };
   }
 }
 
@@ -279,6 +309,7 @@ export async function getPublicQuizAction(
       total_questions: questionsToServe.length,
       total_pool_size: allSanitized.length,
       time_limit_minutes: isPractice ? undefined : (timeParam && timeParam > 0 ? timeParam : quiz.time_limit_minutes),
+      max_tab_switches: isPractice ? undefined : quiz.max_tab_switches,
       header_image_url: quiz.header_image_url,
       topic_quotas: quiz.topic_quotas,
       mode: isPractice ? "practice" : "exam",
@@ -398,7 +429,7 @@ export async function recordStudentHeartbeatAction(
   traineeName: string,
   answeredCount: number,
   totalQuestions: number,
-  status: "in_progress" | "submitted" = "in_progress",
+  status: "in_progress" | "blocked" | "submitted" = "in_progress",
   tabSwitches: number = 0
 ): Promise<{ success: boolean; session?: ActiveStudentSession; error?: string }> {
   if (!quizId || !traineeName?.trim()) {
@@ -426,7 +457,7 @@ export async function checkStudentSessionAction(
   traineeName: string
 ): Promise<{
   success: boolean;
-  status: "none" | "in_progress" | "completed" | "auto_submitted";
+  status: "none" | "in_progress" | "blocked" | "completed" | "auto_submitted";
   session?: ActiveStudentSession;
   attempt?: Attempt;
   submissionResult?: SubmissionResult;
@@ -481,11 +512,14 @@ export async function checkStudentSessionAction(
       };
     }
 
-    // 3. Check for an in-progress session
+    // 3. Check for a blocked or in-progress session
     const activeSession = await fetchStudentActiveSession(quizId, cleanName);
-    if (activeSession && activeSession.status === "in_progress") {
-      // If student has 10 or more tab switches, finalize immediately
-      if (activeSession.tab_switches && activeSession.tab_switches >= 10) {
+    if (activeSession && (activeSession.status === "in_progress" || activeSession.status === "blocked")) {
+      const quiz = await fetchQuizById(quizId);
+      const hasCustomBlockLimit = Boolean(quiz?.max_tab_switches && quiz.max_tab_switches > 0);
+
+      // If no custom block limit is configured and student has 10+ tab switches, finalize immediately
+      if (!hasCustomBlockLimit && activeSession.tab_switches && activeSession.tab_switches >= 10) {
         await autoFinalizeExpiredSessions(quizId);
         const autoAttempt = await fetchStudentAttempt(quizId, cleanName);
         if (autoAttempt) {
@@ -548,6 +582,20 @@ export async function checkStudentSessionAction(
           }
         }
         secondsLeft = Math.max(1, diffSec);
+      }
+
+      if (
+        activeSession.status === "blocked" ||
+        (hasCustomBlockLimit && activeSession.tab_switches && activeSession.tab_switches >= (quiz?.max_tab_switches || 0))
+      ) {
+        return {
+          success: true,
+          status: "blocked",
+          session: activeSession,
+          secondsLeft,
+          message:
+            "🔒 Your exam session is currently blocked because you exceeded the allowed number of tab switches. Please ask the administrator to reset your session.",
+        };
       }
 
       const answeredCount = activeSession.answers ? Object.keys(activeSession.answers).length : 0;
@@ -634,6 +682,77 @@ export async function saveStudentProgressAction(
     return { success: true, session };
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Error saving student progress";
+    return { success: false, error: message };
+  }
+}
+
+// 6d. Block Student Session when max_tab_switches is reached
+export async function blockStudentSessionAction(
+  quizId: string,
+  traineeName: string,
+  currentQuestionIdx: number,
+  answers: Record<number, string>,
+  servedIndices?: number[],
+  tabSwitches: number = 0
+): Promise<{ success: boolean; session?: ActiveStudentSession; error?: string }> {
+  if (!quizId || !traineeName?.trim()) {
+    return { success: false, error: "Missing required parameters" };
+  }
+  try {
+    const session = await saveStudentSessionProgress(quizId, traineeName.trim(), {
+      current_question_idx: currentQuestionIdx,
+      answers,
+      answered_count: Object.keys(answers).length,
+      served_indices: servedIndices,
+      tab_switches: tabSwitches,
+      mode: "exam",
+      status: "blocked",
+    });
+    return { success: true, session };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Error blocking student session";
+    return { success: false, error: message };
+  }
+}
+
+// 6e. Lightweight Unlock Check for Blocked Candidate
+export async function checkStudentUnlockStatusAction(
+  quizId: string,
+  traineeName: string
+): Promise<{ success: boolean; unlocked: boolean; tabSwitches?: number; error?: string }> {
+  if (!quizId || !traineeName?.trim()) {
+    return { success: false, unlocked: false, error: "Missing required parameters" };
+  }
+  try {
+    const session = await fetchStudentActiveSession(quizId, traineeName.trim());
+    if (!session) {
+      return { success: true, unlocked: false };
+    }
+    const isUnlocked = session.status === "in_progress";
+    return { success: true, unlocked: isUnlocked, tabSwitches: session.tab_switches || 0 };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Error checking unlock status";
+    return { success: false, unlocked: false, error: message };
+  }
+}
+
+// 6f. Admin Reset / Unlock Blocked Student Session (Admin only)
+export async function resetBlockedStudentSessionAction(
+  quizId: string,
+  traineeName: string
+): Promise<{ success: boolean; session?: ActiveStudentSession; error?: string }> {
+  const isAuth = await isAuthenticated();
+  if (!isAuth) {
+    return { success: false, error: "Unauthorized. Admin login required." };
+  }
+  if (!quizId || !traineeName?.trim()) {
+    return { success: false, error: "Missing quizId or traineeName" };
+  }
+  try {
+    const session = await resetBlockedStudentSession(quizId, traineeName.trim());
+    return { success: true, session };
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : "Error resetting blocked session";
     return { success: false, error: message };
   }
 }

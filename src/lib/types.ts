@@ -24,6 +24,7 @@ export interface Quiz {
   raw_json: QuestionItem[];
   questions_per_attempt?: number;
   time_limit_minutes?: number;
+  max_tab_switches?: number;
   header_image_url?: string;
   topic_quotas?: Record<string, number>;
   category?: string;
@@ -38,6 +39,7 @@ export interface QuizPublic {
   total_questions: number;
   total_pool_size?: number;
   time_limit_minutes?: number;
+  max_tab_switches?: number;
   header_image_url?: string;
   topic_quotas?: Record<string, number>;
   mode?: "exam" | "practice";
@@ -49,7 +51,7 @@ export interface ActiveStudentSession {
   quiz_id: string;
   answered_count: number;
   total_questions: number;
-  status: "in_progress" | "submitted";
+  status: "in_progress" | "blocked" | "submitted";
   tab_switches?: number;
   last_active: string;
   started_at?: string;

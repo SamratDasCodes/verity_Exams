@@ -149,7 +149,8 @@ export async function insertQuiz(
   header_image_url?: string,
   topic_quotas?: Record<string, number>,
   category?: string,
-  tags?: string[]
+  tags?: string[],
+  max_tab_switches?: number
 ): Promise<Quiz> {
   const supabase = getSupabaseClient();
   if (supabase) {
@@ -158,6 +159,7 @@ export async function insertQuiz(
     if (topic_quotas) payload.topic_quotas = topic_quotas;
     if (category) payload.category = category;
     if (tags && tags.length > 0) payload.tags = tags;
+    if (max_tab_switches && max_tab_switches > 0) payload.max_tab_switches = max_tab_switches;
 
     let { data, error } = await supabase
       .from("quizzes")
@@ -176,7 +178,7 @@ export async function insertQuiz(
     }
 
     if (!error && data) {
-      return { ...data, header_image_url, topic_quotas, category, tags } as Quiz;
+      return { ...data, header_image_url, topic_quotas, category, tags, max_tab_switches } as Quiz;
     }
     console.error("Supabase insert quiz failed:", error?.message);
     if (isSupabaseConfigured || process.env.VERCEL) {
@@ -200,10 +202,44 @@ export async function insertQuiz(
     topic_quotas: topic_quotas || undefined,
     category: category || undefined,
     tags: tags && tags.length > 0 ? tags : undefined,
+    max_tab_switches: max_tab_switches && max_tab_switches > 0 ? max_tab_switches : undefined,
   };
   store.quizzes.unshift(newQuiz);
   saveLocalStore(store);
   return newQuiz;
+}
+
+export async function updateQuizMaxTabSwitches(
+  quizId: string,
+  max_tab_switches?: number
+): Promise<Quiz> {
+  const cleanLimit = max_tab_switches && max_tab_switches > 0 ? Math.floor(max_tab_switches) : undefined;
+
+  const store = getLocalStore();
+  const idx = store.quizzes.findIndex((q) => q.id === quizId);
+  if (idx !== -1) {
+    store.quizzes[idx].max_tab_switches = cleanLimit;
+    saveLocalStore(store);
+  }
+
+  const supabase = getSupabaseClient();
+  if (supabase) {
+    const { data, error } = await supabase
+      .from("quizzes")
+      .update({ max_tab_switches: cleanLimit ?? null })
+      .eq("id", quizId)
+      .select()
+      .single();
+
+    if (!error && data) {
+      return data as Quiz;
+    }
+    console.warn("Supabase update max_tab_switches failed:", error?.message);
+  }
+
+  const existing = await fetchQuizById(quizId);
+  if (!existing) throw new Error("Quiz not found");
+  return { ...existing, max_tab_switches: cleanLimit };
 }
 
 export async function updateQuizCategoryAndTags(
@@ -490,7 +526,7 @@ export async function saveStudentSessionProgress(
     answers?: Record<number, string>;
     served_indices?: number[];
     tab_switches?: number;
-    status?: "in_progress" | "submitted";
+    status?: "in_progress" | "blocked" | "submitted";
     mode?: "exam" | "practice";
     started_at?: string;
     expires_at?: string;
@@ -601,7 +637,7 @@ export async function recordStudentHeartbeat(
   traineeName: string,
   answeredCount: number,
   totalQuestions: number,
-  status: "in_progress" | "submitted" = "in_progress",
+  status: "in_progress" | "blocked" | "submitted" = "in_progress",
   tabSwitches: number = 0
 ): Promise<ActiveStudentSession> {
   return saveStudentSessionProgress(quizId, traineeName, {
@@ -609,6 +645,16 @@ export async function recordStudentHeartbeat(
     total_questions: totalQuestions,
     status,
     tab_switches: tabSwitches,
+  });
+}
+
+export async function resetBlockedStudentSession(
+  quizId: string,
+  traineeName: string
+): Promise<ActiveStudentSession> {
+  return saveStudentSessionProgress(quizId, traineeName, {
+    status: "in_progress",
+    tab_switches: 0,
   });
 }
 
@@ -675,7 +721,9 @@ export async function autoFinalizeExpiredSessions(quizId?: string): Promise<Atte
       }
     }
 
-    const isCheating = Boolean(session.tab_switches && session.tab_switches >= 10);
+    // Only auto-disqualify on 10+ tab switches when admin has NOT configured custom block-and-reset mode
+    const hasCustomBlockLimit = Boolean(q.max_tab_switches && q.max_tab_switches > 0);
+    const isCheating = !hasCustomBlockLimit && Boolean(session.tab_switches && session.tab_switches >= 10);
 
     if (isExpired || isCheating) {
       const reason: "time_expired" | "tab_switches_exceeded" = isCheating ? "tab_switches_exceeded" : "time_expired";
@@ -758,7 +806,7 @@ export async function fetchLiveStudentSessions(quizId: string): Promise<ActiveSt
         .from("live_sessions")
         .select("*")
         .eq("quiz_id", quizId)
-        .or(`status.eq.submitted,last_active.gte.${twoMinutesAgo}`)
+        .or(`status.eq.submitted,status.eq.blocked,last_active.gte.${twoMinutesAgo}`)
         .order("last_active", { ascending: false });
 
       if (!error && data) {
@@ -778,7 +826,7 @@ export async function fetchLiveStudentSessions(quizId: string): Promise<ActiveSt
   const nowMs = Date.now();
   return store.live_sessions
     .filter((s) => s.quiz_id === quizId)
-    .filter((s) => s.status === "submitted" || nowMs - new Date(s.last_active).getTime() < 120000)
+    .filter((s) => s.status === "submitted" || s.status === "blocked" || nowMs - new Date(s.last_active).getTime() < 120000)
     .sort((a, b) => new Date(b.last_active).getTime() - new Date(a.last_active).getTime());
 }
 
